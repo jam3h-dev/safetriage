@@ -577,6 +577,19 @@ class _DashboardHandler(BaseHTTPRequestHandler):
 
         self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
+    def _drain_request_body(self, max_bytes: int = 1_048_576) -> None:
+        """Drain bounded unread POST body bytes before closing so Windows sends TCP FIN instead of RST."""
+        try:
+            raw_len = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            return
+        to_drain = min(max(raw_len, 0), max_bytes)
+        while to_drain > 0:
+            chunk = self.rfile.read(min(65536, to_drain))
+            if not chunk:
+                break
+            to_drain -= len(chunk)
+
     def do_POST(self) -> None:  # noqa: N802
         # Block cross-origin browser CSRF attempts against localhost control endpoints
         origin = (self.headers.get("Origin") or "").strip().lower()
@@ -586,6 +599,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             or origin.startswith("http://localhost:")
             or origin == "http://localhost"
         ):
+            self._drain_request_body()
+            self.close_connection = True
             self._send_json({"error": "Forbidden cross-origin request"}, status=HTTPStatus.FORBIDDEN)
             return
 
@@ -601,14 +616,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Negative Content-Length"}, status=HTTPStatus.BAD_REQUEST)
             return
         if raw_len > 65536:
-            # Drain bounded request bytes (up to 1 MiB) before closing so Windows
-            # TCP stack sends a clean FIN rather than RST (WinError 10054) to HTTP clients.
-            to_drain = min(raw_len, 1_048_576)
-            while to_drain > 0:
-                chunk = self.rfile.read(min(65536, to_drain))
-                if not chunk:
-                    break
-                to_drain -= len(chunk)
+            self._drain_request_body()
             self.close_connection = True
             self._send_json({"error": "Payload exceeds 64 KiB limit"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             return

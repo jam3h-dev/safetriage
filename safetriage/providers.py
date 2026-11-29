@@ -251,23 +251,19 @@ class GeminiProvider(LLMProvider):
         if not ordered:
             raise ProviderError("No generateContent-capable Gemini models available for this API key.")
 
-        # Probe top candidates with a tiny health check so retired models (404) are skipped automatically
-        with httpx.Client(timeout=20.0, transport=self._transport) as client:
-            for cand in ordered[:6]:
+        # Probe top candidates with a fast fail-over health check so retired (404),
+        # overloaded (503), timed-out, or quota-exhausted (429) models are skipped quickly.
+        with httpx.Client(timeout=8.0, transport=self._transport) as client:
+            for cand in ordered[:10]:
                 probe_url = f"{self._BASE_URL}/models/{cand}:generateContent"
                 try:
-                    probe = _request_with_retry(
-                        client,
-                        "POST",
+                    probe = client.post(
                         probe_url,
                         headers=self._headers,
                         json={
                             "contents": [{"role": "user", "parts": [{"text": "OK"}]}],
                             "generationConfig": {"maxOutputTokens": 4},
                         },
-                        max_retries=self._max_retries,
-                        base_delay_s=self._base_delay_s,
-                        sleep_fn=self._sleep_fn,
                     )
                     if probe.status_code == 200:
                         return cand
