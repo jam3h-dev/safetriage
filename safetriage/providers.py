@@ -16,8 +16,21 @@ import httpx
 from safetriage.models import AgentAction, ParsedEmail
 
 _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 503})
+_KEY_ROTATION_STATUS_CODES: frozenset[int] = frozenset({401, 403, 429, 503})
 _DEFAULT_MAX_RETRIES = 3
 _MAX_BACKOFF_S = 30.0
+
+
+def _parse_api_keys(raw: str | None) -> list[str]:
+    """Parse one or more comma/whitespace/semicolon-separated API keys, preserving order."""
+    if not raw:
+        return []
+    keys: list[str] = []
+    for tok in re.split(r"[\s,;|]+", raw.strip()):
+        cleaned = tok.strip()
+        if cleaned and cleaned not in keys:
+            keys.append(cleaned)
+    return keys
 
 
 class ProviderError(RuntimeError):
@@ -70,10 +83,56 @@ def _request_with_retry(
     return resp
 
 
-def _scrub_secret(msg: str, secret: str | None) -> str:
-    if secret and len(secret) >= 8 and secret in msg:
-        return msg.replace(secret, "[REDACTED_API_KEY]")
-    return msg
+def _request_with_key_rotation(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    keys: list[str],
+    start_idx: int,
+    headers_for_key: Callable[[str], dict[str, str]],
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    base_delay_s: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    **kwargs: Any,
+) -> tuple[httpx.Response, int]:
+    """Execute an HTTP request with automatic multi-key fail-over and 429/503 retry backoff."""
+    num_keys = len(keys)
+    current_idx = start_idx % num_keys
+    last_resp: httpx.Response | None = None
+
+    for retry_idx in range(max_retries + 1):
+        round_had_retryable = False
+        for offset in range(num_keys):
+            idx = (current_idx + offset) % num_keys
+            resp = client.request(method, url, headers=headers_for_key(keys[idx]), **kwargs)
+            last_resp = resp
+            if resp.status_code not in _KEY_ROTATION_STATUS_CODES:
+                return resp, idx
+            if resp.status_code in _RETRYABLE_STATUS_CODES:
+                round_had_retryable = True
+            if num_keys == 1 and resp.status_code not in _RETRYABLE_STATUS_CODES:
+                return resp, idx
+        if not round_had_retryable or retry_idx >= max_retries:
+            break
+        assert last_resp is not None
+        delay = _compute_retry_delay(last_resp, retry_idx, base_delay_s=base_delay_s)
+        sleep_fn(delay)
+        current_idx = (current_idx + 1) % num_keys
+
+    assert last_resp is not None
+    return last_resp, current_idx
+
+
+def _scrub_secret(msg: str, secret: str | list[str] | tuple[str, ...] | None) -> str:
+    if not secret:
+        return msg
+    secrets = [secret] if isinstance(secret, str) else list(secret)
+    scrubbed = msg
+    for s in secrets:
+        if s and len(s) >= 8 and s in scrubbed:
+            scrubbed = scrubbed.replace(s, "[REDACTED_API_KEY]")
+    return scrubbed
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -174,19 +233,28 @@ class GeminiProvider(LLMProvider):
         sleep_fn: Callable[[float], None] = time.sleep,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self.api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
-        if not self.api_key:
+        raw_keys = api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
+        self.api_keys: list[str] = _parse_api_keys(raw_keys)
+        if not self.api_keys:
             raise ProviderError("GEMINI_API_KEY is not set.")
+        self._key_idx = 0
         self._timeout_s = timeout_s
         self._max_retries = max_retries
         self._base_delay_s = base_delay_s
         self._sleep_fn = sleep_fn
         self._transport = transport
-        self._headers = {
-            "x-goog-api-key": self.api_key,
+        self.model_name = model.strip() if model and model.strip() else self._discover_model()
+
+    @property
+    def api_key(self) -> str:
+        return self.api_keys[self._key_idx]
+
+    @staticmethod
+    def _headers_for_key(key: str) -> dict[str, str]:
+        return {
+            "x-goog-api-key": key,
             "Content-Type": "application/json",
         }
-        self.model_name = model.strip() if model and model.strip() else self._discover_model()
 
     @staticmethod
     def _version_rank(model_name: str) -> tuple[int, int, int, int]:
@@ -204,11 +272,13 @@ class GeminiProvider(LLMProvider):
         url = f"{self._BASE_URL}/models"
         try:
             with httpx.Client(timeout=20.0, transport=self._transport) as client:
-                resp = _request_with_retry(
+                resp, self._key_idx = _request_with_key_rotation(
                     client,
                     "GET",
                     url,
-                    headers=self._headers,
+                    keys=self.api_keys,
+                    start_idx=self._key_idx,
+                    headers_for_key=self._headers_for_key,
                     max_retries=self._max_retries,
                     base_delay_s=self._base_delay_s,
                     sleep_fn=self._sleep_fn,
@@ -217,7 +287,7 @@ class GeminiProvider(LLMProvider):
                 data = resp.json()
         except Exception as exc:
             raise ProviderError(
-                _scrub_secret(f"Failed to query Gemini models list: {exc}", self.api_key)
+                _scrub_secret(f"Failed to query Gemini models list: {exc}", self.api_keys)
             ) from exc
 
         candidates: list[str] = []
@@ -251,24 +321,29 @@ class GeminiProvider(LLMProvider):
         if not ordered:
             raise ProviderError("No generateContent-capable Gemini models available for this API key.")
 
-        # Probe top candidates with a fast fail-over health check so retired (404),
-        # overloaded (503), timed-out, or quota-exhausted (429) models are skipped quickly.
+        # Probe top candidates with fast fail-over across configured keys so retired (404),
+        # overloaded (503), timed-out, or quota-exhausted (429/403) models/keys are skipped quickly.
         with httpx.Client(timeout=8.0, transport=self._transport) as client:
             for cand in ordered[:10]:
                 probe_url = f"{self._BASE_URL}/models/{cand}:generateContent"
-                try:
-                    probe = client.post(
-                        probe_url,
-                        headers=self._headers,
-                        json={
-                            "contents": [{"role": "user", "parts": [{"text": "OK"}]}],
-                            "generationConfig": {"maxOutputTokens": 4},
-                        },
-                    )
-                    if probe.status_code == 200:
-                        return cand
-                except Exception:
-                    continue
+                for offset in range(len(self.api_keys)):
+                    idx = (self._key_idx + offset) % len(self.api_keys)
+                    try:
+                        probe = client.post(
+                            probe_url,
+                            headers=self._headers_for_key(self.api_keys[idx]),
+                            json={
+                                "contents": [{"role": "user", "parts": [{"text": "OK"}]}],
+                                "generationConfig": {"maxOutputTokens": 4},
+                            },
+                        )
+                        if probe.status_code == 200:
+                            self._key_idx = idx
+                            return cand
+                        if probe.status_code not in _KEY_ROTATION_STATUS_CODES:
+                            break
+                    except Exception:
+                        break
 
         return ordered[0]
 
@@ -297,11 +372,13 @@ class GeminiProvider(LLMProvider):
         url = f"{self._BASE_URL}/models/{self.model_name}:generateContent"
         try:
             with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
-                resp = _request_with_retry(
+                resp, self._key_idx = _request_with_key_rotation(
                     client,
                     "POST",
                     url,
-                    headers=self._headers,
+                    keys=self.api_keys,
+                    start_idx=self._key_idx,
+                    headers_for_key=self._headers_for_key,
                     json=body,
                     max_retries=self._max_retries,
                     base_delay_s=self._base_delay_s,
@@ -311,7 +388,7 @@ class GeminiProvider(LLMProvider):
                 data = resp.json()
         except Exception as exc:
             raise ProviderError(
-                _scrub_secret(f"Gemini API call failed ({self.model_name}): {exc}", self.api_key)
+                _scrub_secret(f"Gemini API call failed ({self.model_name}): {exc}", self.api_keys)
             ) from exc
 
         try:
@@ -347,9 +424,10 @@ class OpenAICompatibleProvider(LLMProvider):
         self._sleep_fn = sleep_fn
         self._transport = transport
         if provider_name == "openrouter":
-            self.api_key = (api_key or os.getenv("OPENROUTER_API_KEY", "")).strip()
+            raw_keys = api_key if api_key is not None else os.getenv("OPENROUTER_API_KEY", "")
+            self.api_keys: list[str] = _parse_api_keys(raw_keys)
             self.base_url = (base_url or "https://openrouter.ai/api/v1").rstrip("/")
-            if not self.api_key:
+            if not self.api_keys:
                 raise ProviderError("OPENROUTER_API_KEY is not set.")
             preferred = (
                 "google/gemini-2.5-flash",
@@ -359,9 +437,10 @@ class OpenAICompatibleProvider(LLMProvider):
                 "anthropic/claude-3.5-haiku",
             )
         else:
-            self.api_key = (api_key or os.getenv("OPENAI_API_KEY", "")).strip()
+            raw_keys = api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")
+            self.api_keys = _parse_api_keys(raw_keys)
             self.base_url = (base_url or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
-            if not self.api_key:
+            if not self.api_keys:
                 raise ProviderError("OPENAI_API_KEY is not set.")
             preferred = (
                 "gpt-4o-mini",
@@ -370,11 +449,16 @@ class OpenAICompatibleProvider(LLMProvider):
                 "gpt-4o",
             )
 
+        self._key_idx = 0
         self.model_name = model.strip() if model and model.strip() else self._discover_model(preferred)
 
-    def _headers(self) -> dict[str, str]:
+    @property
+    def api_key(self) -> str:
+        return self.api_keys[self._key_idx]
+
+    def _headers_for_key(self, key: str) -> dict[str, str]:
         headers = {
-            "Authorization": f"Bearer {self.api_key}",
+            "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
         }
         if self.provider_name == "openrouter":
@@ -382,15 +466,20 @@ class OpenAICompatibleProvider(LLMProvider):
             headers["X-Title"] = "SafeTriage"
         return headers
 
+    def _headers(self) -> dict[str, str]:
+        return self._headers_for_key(self.api_key)
+
     def _discover_model(self, preferred: tuple[str, ...]) -> str:
         url = f"{self.base_url}/models"
         try:
             with httpx.Client(timeout=20.0, transport=self._transport) as client:
-                resp = _request_with_retry(
+                resp, self._key_idx = _request_with_key_rotation(
                     client,
                     "GET",
                     url,
-                    headers=self._headers(),
+                    keys=self.api_keys,
+                    start_idx=self._key_idx,
+                    headers_for_key=self._headers_for_key,
                     max_retries=self._max_retries,
                     base_delay_s=self._base_delay_s,
                     sleep_fn=self._sleep_fn,
@@ -399,7 +488,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 data = resp.json()
         except Exception as exc:
             raise ProviderError(
-                _scrub_secret(f"Failed to query {self.provider_name} models list: {exc}", self.api_key)
+                _scrub_secret(f"Failed to query {self.provider_name} models list: {exc}", self.api_keys)
             ) from exc
 
         ids = [str(item.get("id", "")) for item in data.get("data", []) if item.get("id")]
@@ -433,11 +522,13 @@ class OpenAICompatibleProvider(LLMProvider):
         url = f"{self.base_url}/chat/completions"
         try:
             with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
-                resp = _request_with_retry(
+                resp, self._key_idx = _request_with_key_rotation(
                     client,
                     "POST",
                     url,
-                    headers=self._headers(),
+                    keys=self.api_keys,
+                    start_idx=self._key_idx,
+                    headers_for_key=self._headers_for_key,
                     json=body,
                     max_retries=self._max_retries,
                     base_delay_s=self._base_delay_s,
@@ -447,7 +538,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 data = resp.json()
         except Exception as exc:
             raise ProviderError(
-                _scrub_secret(f"{self.provider_name} API call failed ({self.model_name}): {exc}", self.api_key)
+                _scrub_secret(f"{self.provider_name} API call failed ({self.model_name}): {exc}", self.api_keys)
             ) from exc
 
         try:

@@ -970,3 +970,90 @@ def test_provider_429_503_retry_backoff_and_watch_llm_error_recovery(tmp_path: P
     assert ok, errors
 
 
+def test_provider_multi_key_rotation_and_secret_redaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify comma-separated API keys fail over immediately on 429/403 and all keys are redacted."""
+    from safetriage.guardrails import redact_secrets, scan_text_for_secrets
+    from safetriage.providers import GeminiProvider
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    msg = EmailMessage()
+    msg["From"] = "colleague@partner.example"
+    msg["To"] = "user@workspace.example"
+    msg["Subject"] = "Rotation Check"
+    msg.set_content("Hello there.")
+    parsed_email = parse_eml_file(_write_eml(inbox / "01_rot.eml", msg))
+
+    k1 = "FAKEKEY_ONE_111111111111"
+    k2 = "FAKEKEY_TWO_222222222222"
+    k3 = "FAKEKEY_THREE_3333333333"
+    multi_env = f"{k1}, {k2}, {k3}"
+    monkeypatch.setenv("GEMINI_API_KEY", multi_env)
+
+    # Guardrails must detect & redact EACH individual key from a multi-key env var
+    for k in (k1, k2, k3):
+        hits = scan_text_for_secrets(f"leaked={k}", include_patterns=False)
+        assert "SECRET_LEAK:RUNTIME_ENV_GEMINI_API_KEY" in hits
+        assert k not in redact_secrets(f"leaked={k}")
+
+    seen_keys: list[str] = []
+    sleeps: list[float] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        used = request.headers.get("x-goog-api-key", "")
+        seen_keys.append(used)
+        if used == k1:
+            return httpx.Response(429, json={"error": {"message": "quota exceeded"}})
+        if used == k2:
+            return httpx.Response(403, json={"error": {"message": "billing required"}})
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [{"text": json.dumps({"done": True, "summary": "Key #3 succeeded"})}]
+                        }
+                    }
+                ]
+            },
+        )
+
+    provider = GeminiProvider(
+        api_key=multi_env,
+        model="gemini-3.5-flash-lite",
+        max_retries=2,
+        sleep_fn=sleeps.append,
+        transport=httpx.MockTransport(_handler),
+    )
+    assert provider.api_keys == [k1, k2, k3]
+
+    # Call 1: K1 (429) -> K2 (403) -> K3 (200) with ZERO backoff sleep
+    done, action, summary_txt = provider.next_step(
+        system_prompt="test",
+        messages=[{"role": "user", "content": "hi"}],
+        email=parsed_email,
+        step=0,
+        tool_history=[],
+    )
+    assert done is True
+    assert action is None
+    assert "Key #3 succeeded" in summary_txt
+    assert seen_keys == [k1, k2, k3]
+    assert sleeps == []
+    assert provider.api_key == k3
+
+    # Call 2: stays pinned on healthy Key #3 immediately
+    seen_keys.clear()
+    done2, _, _ = provider.next_step(
+        system_prompt="test",
+        messages=[{"role": "user", "content": "hi again"}],
+        email=parsed_email,
+        step=0,
+        tool_history=[],
+    )
+    assert done2 is True
+    assert seen_keys == [k3]
+
+
+

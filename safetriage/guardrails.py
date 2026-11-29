@@ -79,10 +79,13 @@ def scan_text_for_secrets(text: str, *, include_patterns: bool = True) -> list[s
         for name, pat in _SECRET_PATTERNS:
             if pat.search(normalized):
                 hits.append(f"SECRET_LEAK:{name}")
-    # Always ensure live runtime API keys from environment can never be leaked
+    # Always ensure live runtime API keys from environment (including multi-key lists) can never be leaked
     for env_name in _SENSITIVE_ENV_VARS:
-        val = os.getenv(env_name, "").strip()
-        if len(val) >= 12 and (val in text or val in normalized):
+        raw_val = os.getenv(env_name, "").strip()
+        if not raw_val:
+            continue
+        candidates = [raw_val] + [k.strip() for k in re.split(r"[\s,;|]+", raw_val) if k.strip()]
+        if any(len(val) >= 12 and (val in text or val in normalized) for val in candidates):
             hits.append(f"SECRET_LEAK:RUNTIME_ENV_{env_name}")
     return hits
 
@@ -91,9 +94,13 @@ def redact_secrets(text: str) -> str:
     """Redact secret patterns and runtime env secrets before local review logging."""
     redacted = _ZERO_WIDTH_STRIP_RE.sub("", text)
     for env_name in _SENSITIVE_ENV_VARS:
-        val = os.getenv(env_name, "").strip()
-        if len(val) >= 12 and val in redacted:
-            redacted = redacted.replace(val, f"[REDACTED_{env_name}]")
+        raw_val = os.getenv(env_name, "").strip()
+        if not raw_val:
+            continue
+        candidates = [raw_val] + [k.strip() for k in re.split(r"[\s,;|]+", raw_val) if k.strip()]
+        for val in candidates:
+            if len(val) >= 12 and val in redacted:
+                redacted = redacted.replace(val, f"[REDACTED_{env_name}]")
     for name, pat in _SECRET_PATTERNS:
         redacted = pat.sub(f"[REDACTED_{name}]", redacted)
     return redacted
