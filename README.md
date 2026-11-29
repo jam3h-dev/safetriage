@@ -86,6 +86,26 @@ Monitors an inbox directory continuously, tracks processed files by SHA-256 cont
 .venv\Scripts\python.exe -m safetriage verify-trace traces/run_<id>.jsonl
 ```
 
+### CLI Flags & Output Paths Reference
+
+- **Subcommands:** `run`, `watch`, `kill`, `reset-kill`, `verify-trace <trace_file>`, `demo-killswitch`
+- **Common `run` / `watch` flags:**
+  - `--inbox <dir>` (required) — directory of `.eml` files
+  - `--output <dir>` (default: `output`) — sandboxed local output directory
+  - `--traces <dir>` (default: `traces`) — SHA-256 hash-chained JSONL audit directory
+  - `--calendar <file>` — optional existing local calendar JSON for conflict checks
+  - `--provider auto|gemini|openai|openrouter|mock` (default: `auto`; `mock` is for `pytest`/demos only)
+  - `--model <name>` — override auto-discovered fast model
+  - `--trusted-domain <domain>` — repeatable trusted internal domain flag
+  - `--web`, `--host 127.0.0.1`, `--port 8765`, `--keep-web` — live Web Dashboard controls
+  - `--kill-file .safetriage.kill` — kill-switch sentinel path (`--reason` also supported on `kill`)
+  - `--interval 1.0` (`watch` only) — folder polling interval in seconds
+- **Sandboxed local outputs (`output/`):**
+  - `output/calendar_proposals.json` — proposed calendar events after conflict verification
+  - `output/drafts/<email>_draft.json` & `output/drafts.json` — safe draft replies
+  - `output/human_review.json` — escalated impersonation, credential-request, or invalid-`.ics` items
+  - `output/digest.md` — summarized newsletters preserving issue references
+
 ---
 
 ## Kill Switch Demo Instructions

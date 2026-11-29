@@ -154,8 +154,8 @@ class KillSwitch:
                 rsn = self._reason or "Kill switch active"
             raise KillSwitchTriggered(source=src, reason=rsn, context=context)
 
-    def wait(self, timeout_s: float, poll_interval_s: float = 0.05) -> bool:
-        """Sleep up to `timeout_s`, waking in <=50ms if memory event OR sentinel file triggers."""
+    def wait(self, timeout_s: float, poll_interval_s: float = 0.015) -> bool:
+        """Sleep up to `timeout_s`, waking in <25ms if memory event OR sentinel file triggers."""
         remaining = max(0.0, timeout_s)
         while remaining > 0:
             if self.is_triggered():

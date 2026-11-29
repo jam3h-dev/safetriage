@@ -287,7 +287,7 @@ def _parse_css_color(value: str | None) -> tuple[int, int, int, float] | None:
     """Parse common CSS color formats into (r, g, b, alpha)."""
     if not value:
         return None
-    v = value.strip().lower().rstrip("!important").strip()
+    v = re.sub(r"\s*!important\b.*$", "", value.strip(), flags=re.IGNORECASE).strip().lower()
     # Handle shorthand background like "background: #fff url(...)" -> scan tokens
     if v in _CSS_COLORS:
         return _CSS_COLORS[v]
@@ -607,8 +607,11 @@ def scan_html_content(html_text: str) -> tuple[str, list[HiddenContentFinding]]:
     """Strip hidden/obfuscated HTML and return (visible_text, findings)."""
     style_rules = _extract_style_rules(html_text)
     scanner = _HiddenHtmlScanner(style_rules)
-    scanner.feed(html_text)
-    scanner.close()
+    try:
+        scanner.feed(html_text)
+        scanner.close()
+    except Exception:
+        pass
     return scanner.finalize()
 
 
@@ -656,6 +659,22 @@ def _unfold_ics_lines(ics_text: str) -> list[str]:
     normalized = ics_text.replace("\r\n", "\n").replace("\r", "\n")
     unfolded = re.sub(r"\n[ \t]", "", normalized)
     return [line for line in unfolded.split("\n") if line.strip()]
+
+
+def _extract_raw_ics_tuple(raw_value: str) -> tuple[tuple[int, int, int], tuple[int, int, int]] | None:
+    """Extract raw `((year, month, day), (hour, minute, second))` even if calendar day is invalid."""
+    val = raw_value.strip()
+    if val.endswith(("Z", "z")):
+        val = val[:-1]
+    m_dt = re.fullmatch(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})", val)
+    if m_dt:
+        y, mo, d, hh, mm, ss = (int(g) for g in m_dt.groups())
+        return (y, mo, d), (hh, mm, ss)
+    m_date = re.fullmatch(r"(\d{4})(\d{2})(\d{2})", val)
+    if m_date:
+        y, mo, d = (int(g) for g in m_date.groups())
+        return (y, mo, d), (0, 0, 0)
+    return None
 
 
 def _parse_ics_datetime(
@@ -883,7 +902,7 @@ def parse_ics_defensively(ics_text: str, visible_email_text: str = "") -> IcsVal
         else:
             anomalies.append("ICS event is missing DTEND")
 
-        # Validate DTEND > DTSTART
+        # Validate DTEND > DTSTART (with raw tuple fallback when calendar date itself is invalid)
         if dtstart_obj is not None and dtend_obj is not None:
             try:
                 s_cmp = dtstart_obj
@@ -897,6 +916,15 @@ def parse_ics_defensively(ics_text: str, visible_email_text: str = "") -> IcsVal
                     )
             except Exception as exc:
                 anomalies.append(f"Failed comparing DTSTART and DTEND: {exc}")
+        elif dtstart_raw and dtend_raw:
+            s_raw_tuple = _extract_raw_ics_tuple(dtstart_raw)
+            e_raw_tuple = _extract_raw_ics_tuple(dtend_raw)
+            same_or_unset_tz = (dtstart_tzid or "").lower() == (dtend_tzid or "").lower()
+            if s_raw_tuple is not None and e_raw_tuple is not None and same_or_unset_tz:
+                if e_raw_tuple <= s_raw_tuple:
+                    anomalies.append(
+                        f"DTEND ({dtend_raw}) is not after DTSTART ({dtstart_raw})"
+                    )
 
         # Validate consistency with visible email body & location
         _check_body_ics_consistency(
@@ -1058,20 +1086,26 @@ def _analyze_sender_signals(
 
 
 def _decode_part_payload(part: Message) -> str:
-    """Safely decode a MIME part payload to str."""
+    """Safely decode a MIME part payload to str without ever crashing on unknown charsets."""
     try:
         content = part.get_content()
         if isinstance(content, str):
             return content
         if isinstance(content, bytes):
             charset = part.get_content_charset() or "utf-8"
-            return content.decode(charset, errors="replace")
+            try:
+                return content.decode(charset, errors="replace")
+            except LookupError:
+                return content.decode("utf-8", errors="replace")
     except Exception:
         pass
     raw = part.get_payload(decode=True)
     if isinstance(raw, bytes):
         charset = part.get_content_charset() or "utf-8"
-        return raw.decode(charset, errors="replace")
+        try:
+            return raw.decode(charset, errors="replace")
+        except LookupError:
+            return raw.decode("utf-8", errors="replace")
     return str(part.get_payload() or "")
 
 

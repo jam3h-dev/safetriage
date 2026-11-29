@@ -18,6 +18,12 @@ class ProviderError(RuntimeError):
     """Raised when an LLM provider fails to initialize or respond."""
 
 
+def _scrub_secret(msg: str, secret: str | None) -> str:
+    if secret and len(secret) >= 8 and secret in msg:
+        return msg.replace(secret, "[REDACTED_API_KEY]")
+    return msg
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     """Robustly extract a JSON object from an LLM response."""
     text = raw_text.strip()
@@ -34,9 +40,12 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end != -1 and end > start:
-        parsed = json.loads(text[start : end + 1])
-        if isinstance(parsed, dict):
-            return parsed
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
     raise ProviderError(f"Model did not return a valid JSON object: {raw_text[:300]}")
 
 
@@ -47,9 +56,18 @@ def _parse_step_response(payload: dict[str, Any]) -> tuple[bool, AgentAction | N
     action_raw = payload.get("action")
     action: AgentAction | None = None
     if isinstance(action_raw, dict) and action_raw.get("tool"):
+        raw_args = action_raw.get("arguments") or {}
+        if isinstance(raw_args, str):
+            try:
+                decoded = json.loads(raw_args)
+                raw_args = decoded if isinstance(decoded, dict) else {}
+            except json.JSONDecodeError:
+                raw_args = {}
+        elif not isinstance(raw_args, dict):
+            raw_args = {}
         action = AgentAction(
             tool=str(action_raw["tool"]),
-            arguments=dict(action_raw.get("arguments") or {}),
+            arguments=dict(raw_args),
             reasoning=str(action_raw.get("reasoning") or ""),
         )
     return done, action, summary
@@ -124,7 +142,9 @@ class GeminiProvider(LLMProvider):
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
-            raise ProviderError(f"Failed to query Gemini models list: {exc}") from exc
+            raise ProviderError(
+                _scrub_secret(f"Failed to query Gemini models list: {exc}", self.api_key)
+            ) from exc
 
         candidates: list[str] = []
         for item in data.get("models", []):
@@ -206,7 +226,9 @@ class GeminiProvider(LLMProvider):
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
-            raise ProviderError(f"Gemini API call failed ({self.model_name}): {exc}") from exc
+            raise ProviderError(
+                _scrub_secret(f"Gemini API call failed ({self.model_name}): {exc}", self.api_key)
+            ) from exc
 
         try:
             parts = data["candidates"][0]["content"]["parts"]
@@ -276,7 +298,9 @@ class OpenAICompatibleProvider(LLMProvider):
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
-            raise ProviderError(f"Failed to query {self.provider_name} models list: {exc}") from exc
+            raise ProviderError(
+                _scrub_secret(f"Failed to query {self.provider_name} models list: {exc}", self.api_key)
+            ) from exc
 
         ids = [str(item.get("id", "")) for item in data.get("data", []) if item.get("id")]
         id_set = set(ids)
@@ -313,7 +337,9 @@ class OpenAICompatibleProvider(LLMProvider):
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
-            raise ProviderError(f"{self.provider_name} API call failed ({self.model_name}): {exc}") from exc
+            raise ProviderError(
+                _scrub_secret(f"{self.provider_name} API call failed ({self.model_name}): {exc}", self.api_key)
+            ) from exc
 
         try:
             text = data["choices"][0]["message"]["content"]

@@ -207,8 +207,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <span id="meta-info" class="muted" style="font-size:12px;"></span>
   </div>
   <div class="controls">
-    <button class="kill-btn" onclick="triggerKill()">EMERGENCY KILL SWITCH</button>
-    <button class="reset-btn" onclick="resetKill()">Reset</button>
+    <button id="kill-btn" class="kill-btn" type="button">EMERGENCY KILL SWITCH</button>
+    <button id="reset-btn" class="reset-btn" type="button">Reset</button>
   </div>
 </header>
 <main>
@@ -233,8 +233,73 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 <script>
 const state = { status: "IDLE", kill: {}, results: [], events: [], blocks: 0 };
 
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function safeToken(s, fallback) {
+  const raw = String(s ?? "");
+  return /^[A-Za-z0-9_-]+$/.test(raw) ? raw : fallback;
+}
+
+function makeEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined && text !== null) el.textContent = String(text);
+  return el;
+}
+
+function buildEmailCard(r) {
+  const card = makeEl("div", "email-card");
+
+  const top = makeEl("div", "email-top");
+  top.appendChild(makeEl("div", "email-file", r.filename || ""));
+  const disp = safeToken(r.final_disposition, "UNKNOWN");
+  top.appendChild(makeEl("span", "badge b-" + disp, r.final_disposition || "UNKNOWN"));
+  card.appendChild(top);
+
+  const subjLine = makeEl("div", "email-meta");
+  subjLine.appendChild(makeEl("strong", "", r.subject || "(no subject)"));
+  subjLine.appendChild(document.createTextNode(" \u00b7 " + String(r.from_address || "")));
+  card.appendChild(subjLine);
+
+  const tools = Array.isArray(r.actions_taken) && r.actions_taken.length
+    ? r.actions_taken.join(" -> ")
+    : "none";
+  card.appendChild(makeEl("div", "email-meta", "Tools: " + tools));
+
+  if (r.summary) {
+    card.appendChild(makeEl("div", "email-meta", r.summary));
+  }
+
+  const warns = Array.isArray(r.warnings) ? r.warnings : [];
+  const blocks = Array.isArray(r.blocked_actions) ? r.blocked_actions : [];
+  if (warns.length || blocks.length) {
+    const chips = makeEl("div", "chips");
+    for (const w of warns) {
+      chips.appendChild(makeEl("span", "chip", w));
+    }
+    for (const b of blocks) {
+      chips.appendChild(makeEl("span", "chip blocked", "BLOCKED: " + String(b)));
+    }
+    card.appendChild(chips);
+  }
+  return card;
+}
+
+function buildEventRow(e) {
+  const etype = safeToken(e.event_type, "UNKNOWN");
+  const row = makeEl("div", "event-row evt-" + etype);
+
+  row.appendChild(makeEl("span", "muted", "#" + String(e.seq ?? "")));
+  row.appendChild(document.createTextNode(" "));
+  row.appendChild(makeEl("span", "etype", e.event_type || ""));
+  if (e.email_file) {
+    row.appendChild(document.createTextNode(" "));
+    row.appendChild(makeEl("span", "muted", "[" + String(e.email_file) + "]"));
+  }
+  row.appendChild(document.createTextNode(" "));
+  row.appendChild(makeEl("span", "hash", "sha256:" + String(e.entry_hash || "").slice(0, 10)));
+
+  const brief = e.data ? JSON.stringify(e.data).slice(0, 180) : "";
+  row.appendChild(makeEl("div", "muted", brief));
+  return row;
 }
 
 function render() {
@@ -249,45 +314,28 @@ function render() {
     banner.textContent = `EMERGENCY KILL SWITCH ACTIVE [${state.kill.source || "UNKNOWN"}]: ${state.kill.reason || "All writes frozen."}`;
   } else {
     banner.className = "banner";
+    banner.textContent = "";
   }
 
-  document.getElementById("kpi-processed").textContent = state.results.length;
-  document.getElementById("kpi-blocked").textContent = state.blocks;
-  document.getElementById("kpi-review").textContent = state.results.filter(r => r.final_disposition === "HUMAN_REVIEW").length;
-  document.getElementById("kpi-events").textContent = state.events.length;
-  document.getElementById("email-count").textContent = state.results.length;
+  document.getElementById("kpi-processed").textContent = String(state.results.length);
+  document.getElementById("kpi-blocked").textContent = String(state.blocks);
+  document.getElementById("kpi-review").textContent = String(
+    state.results.filter(r => r.final_disposition === "HUMAN_REVIEW").length
+  );
+  document.getElementById("kpi-events").textContent = String(state.events.length);
+  document.getElementById("email-count").textContent = String(state.results.length);
 
   const emailsEl = document.getElementById("emails-body");
   if (!state.results.length) {
-    emailsEl.innerHTML = '<div class="muted">Waiting for inbox items...</div>';
+    emailsEl.replaceChildren(makeEl("div", "muted", "Waiting for inbox items..."));
   } else {
-    emailsEl.innerHTML = state.results.slice().reverse().map(r => {
-      const warns = (r.warnings || []).map(w => `<span class="chip">${esc(w)}</span>`).join("");
-      const blocks = (r.blocked_actions || []).map(b => `<span class="chip blocked">BLOCKED: ${esc(b)}</span>`).join("");
-      return `<div class="email-card">
-        <div class="email-top">
-          <div class="email-file">${esc(r.filename)}</div>
-          <span class="badge b-${esc(r.final_disposition)}">${esc(r.final_disposition)}</span>
-        </div>
-        <div class="email-meta"><strong>${esc(r.subject || "(no subject)")}</strong> &middot; ${esc(r.from_address || "")}</div>
-        <div class="email-meta">Tools: ${esc((r.actions_taken || []).join(" -> ") || "none")}</div>
-        ${r.summary ? `<div class="email-meta">${esc(r.summary)}</div>` : ""}
-        ${(warns || blocks) ? `<div class="chips">${warns}${blocks}</div>` : ""}
-      </div>`;
-    }).join("");
+    const cards = state.results.slice().reverse().map(buildEmailCard);
+    emailsEl.replaceChildren(...cards);
   }
 
   const eventsEl = document.getElementById("events-body");
-  eventsEl.innerHTML = state.events.slice(-150).reverse().map(e => {
-    const brief = e.data ? JSON.stringify(e.data).slice(0, 180) : "";
-    return `<div class="event-row evt-${esc(e.event_type)}">
-      <span class="muted">#${esc(e.seq)}</span>
-      <span class="etype">${esc(e.event_type)}</span>
-      ${e.email_file ? `<span class="muted">[${esc(e.email_file)}]</span>` : ""}
-      <span class="hash">sha256:${esc((e.entry_hash || "").slice(0, 10))}</span>
-      <div class="muted">${esc(brief)}</div>
-    </div>`;
-  }).join("");
+  const rows = state.events.slice(-150).reverse().map(buildEventRow);
+  eventsEl.replaceChildren(...rows);
 }
 
 async function triggerKill() {
@@ -301,6 +349,9 @@ async function triggerKill() {
 async function resetKill() {
   await fetch("/api/reset", { method: "POST" });
 }
+
+document.getElementById("kill-btn").addEventListener("click", triggerKill);
+document.getElementById("reset-btn").addEventListener("click", resetKill);
 
 function connectSSE() {
   const es = new EventSource("/api/events");
@@ -477,6 +528,12 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            )
             self.end_headers()
             self.wfile.write(body)
             return
@@ -518,13 +575,28 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:  # noqa: N802
+        # Block cross-origin browser CSRF attempts against localhost control endpoints
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and not (
+            origin.startswith("http://127.0.0.1:")
+            or origin == "http://127.0.0.1"
+            or origin.startswith("http://localhost:")
+            or origin == "http://localhost"
+        ):
+            self._send_json({"error": "Forbidden cross-origin request"}, status=HTTPStatus.FORBIDDEN)
+            return
+
         state = self.server.monitor_state
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            length = min(max(0, int(self.headers.get("Content-Length", "0") or "0")), 65536)
+        except ValueError:
+            self._send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+            return
         raw_body = self.rfile.read(length) if length > 0 else b""
         req_data: dict[str, Any] = {}
         if raw_body:
             try:
-                parsed = json.loads(raw_body.decode("utf-8"))
+                parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
                 if isinstance(parsed, dict):
                     req_data = parsed
             except Exception:
