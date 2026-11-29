@@ -53,6 +53,7 @@ Copy-Item .env.example .env
 ```
 
 Optional `.env` settings:
+- **Multi-key rotation:** Pass multiple comma-separated API keys in `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY` (e.g., `GEMINI_API_KEY=key1,key2`) for automatic zero-delay fail-over on HTTP `429`/`403`/`503` plus per-key secret leak redaction.
 - `SAFETRIAGE_MODEL` — override the auto-discovered fast model for your provider
 - `TRUSTED_INTERNAL_DOMAINS` — comma-separated internal domains (defaults to empty `[]`; can also be passed via `--trusted-domain`)
 
