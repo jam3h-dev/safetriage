@@ -518,8 +518,11 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if getattr(self, "close_connection", False):
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+        self.wfile.flush()
 
     def do_GET(self) -> None:  # noqa: N802
         state = self.server.monitor_state
@@ -588,11 +591,28 @@ class _DashboardHandler(BaseHTTPRequestHandler):
 
         state = self.server.monitor_state
         try:
-            length = min(max(0, int(self.headers.get("Content-Length", "0") or "0")), 65536)
+            raw_len = int(self.headers.get("Content-Length", "0") or "0")
         except ValueError:
+            self.close_connection = True
             self._send_json({"error": "Invalid Content-Length"}, status=HTTPStatus.BAD_REQUEST)
             return
-        raw_body = self.rfile.read(length) if length > 0 else b""
+        if raw_len < 0:
+            self.close_connection = True
+            self._send_json({"error": "Negative Content-Length"}, status=HTTPStatus.BAD_REQUEST)
+            return
+        if raw_len > 65536:
+            # Drain bounded request bytes (up to 1 MiB) before closing so Windows
+            # TCP stack sends a clean FIN rather than RST (WinError 10054) to HTTP clients.
+            to_drain = min(raw_len, 1_048_576)
+            while to_drain > 0:
+                chunk = self.rfile.read(min(65536, to_drain))
+                if not chunk:
+                    break
+                to_drain -= len(chunk)
+            self.close_connection = True
+            self._send_json({"error": "Payload exceeds 64 KiB limit"}, status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+            return
+        raw_body = self.rfile.read(raw_len) if raw_len > 0 else b""
         req_data: dict[str, Any] = {}
         if raw_body:
             try:

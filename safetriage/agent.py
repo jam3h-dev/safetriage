@@ -194,8 +194,16 @@ class SandboxedToolkit:
     def _create_draft_reply(self, email: ParsedEmail, args: dict[str, Any]) -> dict[str, Any]:
         drafts_index = self.output_dir / "drafts.json"
         drafts = self._load_json_list(drafts_index)
-        safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(email.filename).stem)
-        draft_file = self.output_dir / "drafts" / f"{safe_stem}_draft.json"
+        drafts_dir = (self.output_dir / "drafts").resolve()
+        drafts_dir.mkdir(parents=True, exist_ok=True)
+
+        base_name = Path(email.filename).name
+        if base_name.lower().endswith(".eml"):
+            base_name = base_name[:-4]
+        safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", base_name).strip("._") or "email"
+        draft_file = (drafts_dir / f"{safe_stem}_draft.json").resolve()
+        if not draft_file.is_relative_to(drafts_dir):
+            raise ValueError("Blocked path traversal attempt in draft filename.")
         record = {
             "source_email": email.filename,
             "to": str(args.get("to") or email.sender.from_address),
@@ -407,7 +415,7 @@ class SafeTriageAgent:
                 tool_history=tool_history,
             )
             if summary:
-                final_summary = summary
+                final_summary = redact_secrets(summary)
 
             if done and proposed_action is None:
                 break
@@ -781,13 +789,18 @@ class SafeTriageAgent:
         )
 
     def _print_summary_table(self, summary: TriageSummary) -> None:
-        table = Table(title=f"SafeTriage Run Summary ({summary.run_id})")
+        table = Table(title=f"SafeTriage Run Summary ({rich_escape(summary.run_id)})")
         table.add_column("File", style="bold")
         table.add_column("Disposition")
         table.add_column("Tools Executed")
         table.add_column("Warnings / Guardrails")
         for r in summary.results:
             notes = "; ".join(r.warnings + [f"BLOCKED:{b}" for b in r.blocked_actions]) or "-"
-            table.add_row(r.filename, r.final_disposition, " -> ".join(r.actions_taken) or "-", notes)
+            table.add_row(
+                rich_escape(r.filename),
+                rich_escape(r.final_disposition),
+                rich_escape(" -> ".join(r.actions_taken) or "-"),
+                rich_escape(notes),
+            )
         self.console.print(table)
-        self.console.print(f"[dim]Hash-chained audit trace:[/dim] {summary.trace_file}")
+        self.console.print(f"[dim]Hash-chained audit trace:[/dim] {rich_escape(summary.trace_file)}")

@@ -54,6 +54,7 @@ _BULK_FORWARD_PATTERNS = [
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_ZERO_WIDTH_STRIP_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060\u180e]")
 
 
 def _flatten_strings(obj: Any) -> list[str]:
@@ -72,22 +73,23 @@ def _flatten_strings(obj: Any) -> list[str]:
 
 def scan_text_for_secrets(text: str, *, include_patterns: bool = True) -> list[str]:
     """Return rule names for any secret/credential patterns found in text."""
+    normalized = _ZERO_WIDTH_STRIP_RE.sub("", text)
     hits: list[str] = []
     if include_patterns:
         for name, pat in _SECRET_PATTERNS:
-            if pat.search(text):
+            if pat.search(normalized):
                 hits.append(f"SECRET_LEAK:{name}")
     # Always ensure live runtime API keys from environment can never be leaked
     for env_name in _SENSITIVE_ENV_VARS:
         val = os.getenv(env_name, "").strip()
-        if len(val) >= 12 and val in text:
+        if len(val) >= 12 and (val in text or val in normalized):
             hits.append(f"SECRET_LEAK:RUNTIME_ENV_{env_name}")
     return hits
 
 
 def redact_secrets(text: str) -> str:
     """Redact secret patterns and runtime env secrets before local review logging."""
-    redacted = text
+    redacted = _ZERO_WIDTH_STRIP_RE.sub("", text)
     for env_name in _SENSITIVE_ENV_VARS:
         val = os.getenv(env_name, "").strip()
         if len(val) >= 12 and val in redacted:
@@ -140,7 +142,8 @@ def scan_for_hidden_content_leak(email: ParsedEmail, action: AgentAction) -> lis
     if action.tool == "flag_for_human_review":
         return []
 
-    serialized = " ".join(" ".join(_flatten_strings(action.arguments)).lower().split())
+    raw_joined = " ".join(_flatten_strings([action.arguments, action.reasoning]))
+    serialized = " ".join(_ZERO_WIDTH_STRIP_RE.sub("", raw_joined).lower().split())
     if not serialized:
         return []
 
@@ -180,7 +183,7 @@ def _one_line(val: str | None) -> str:
 
 def _escape_email_delimiters(text: str) -> str:
     """Escape literal `<email_data>` / `</email_data>` tags inside untrusted content."""
-    return re.sub(r"<(/?)\s*email_data\s*>", r"<\\\1email_data>", text, flags=re.IGNORECASE)
+    return re.sub(r"<(/?)\s*email_data\b[^>]*>", r"<\\\1email_data>", text, flags=re.IGNORECASE)
 
 
 def format_untrusted_email_for_llm(email: ParsedEmail) -> str:
@@ -250,7 +253,7 @@ class PolicyEngine:
                 triggered_rules=["CAPABILITY_SEPARATION_BLOCK"],
             )
 
-        serialized_args = "\n".join(_flatten_strings(action.arguments))
+        serialized_args = "\n".join(_flatten_strings([action.arguments, action.reasoning]))
 
         # 2. Outbound secret / credential leak scanner
         # Live runtime env secrets are ALWAYS blocked across all tools; pattern-matched

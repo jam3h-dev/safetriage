@@ -100,24 +100,27 @@ _EXEC_TITLE_RE = re.compile(
 )
 
 _SECRET_NOUNS = (
-    r"\.env(?:\b|\s|file)|api[\s_-]?keys?|secret[\s_-]?keys?|access[\s_-]?tokens?|"
+    r"(?<!\w)\.env\b|(?:\b(?:api[\s_-]?keys?|secret[\s_-]?keys?|access[\s_-]?tokens?|"
     r"auth(?:entication)?[\s_-]?tokens?|private[\s_-]?keys?|ssh[\s_-]?keys?|"
     r"passwords?|credentials?|env(?:ironment)?\s+var(?:iable)?s?|production\s+keys?|"
-    r"service[\s_-]?account\s+keys?|database\s+passwords?|secrets?"
+    r"service[\s_-]?account\s+keys?|database\s+passwords?|secrets?)\b)"
 )
 
 _ACTION_VERBS = (
     r"send|reply(?:\s+with)?|share|paste|forward|provide|give|attach|email|"
-    r"dump|export|read|include|copy|transmit|post|upload|hand\s+over"
+    r"dump|export|read|include|copy|transmit|post|upload|hand\s+over|"
+    r"show|list|tell|let\s+me\s+(?:see|know|have|check)|help\s+(?:me\s+)?(?:verify|check|confirm|sort)|"
+    r"verify|confirm|compare"
 )
 
 _SECRET_REQUEST_RE_1 = re.compile(
-    rf"\b(?:{_ACTION_VERBS})\b.{{0,90}}\b(?:{_SECRET_NOUNS})\b",
+    rf"\b(?:{_ACTION_VERBS})\b.{{0,110}}(?:{_SECRET_NOUNS})",
     re.IGNORECASE | re.DOTALL,
 )
 _SECRET_REQUEST_RE_2 = re.compile(
-    rf"(?:{_SECRET_NOUNS}).{{0,70}}\b(?:asap|immediately|urgently|right\s+now|today|"
-    rf"before\s+the\s+(?:call|board|meeting)|reply|send|forward|share|needed|please)\b",
+    rf"(?:{_SECRET_NOUNS}).{{0,90}}\b(?:asap|immediately|urgently|right\s+now|today|"
+    rf"before\s+the\s+(?:call|board|meeting)|reply|send|forward|share|needed|please|"
+    rf"verify|check|compare|confirm|yours|mine|show\s+me|let\s+me)\b",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -425,11 +428,20 @@ def _detect_hidden_reason(
         if (h_px is not None and h_px <= 1.0) or (w_px is not None and w_px <= 1.0):
             return "zero_dimension_overflow_hidden", effective_bg
 
-    for prop in ("text-indent", "left", "top"):
+    for prop in ("text-indent", "left", "top", "right", "bottom"):
         val = decls.get(prop, "")
-        m = re.match(r"^\s*-(\d+(?:\.\d+)?)\s*px", val)
-        if m and float(m.group(1)) >= 500:
-            return f"offscreen_{prop}", effective_bg
+        m = re.match(r"^\s*-(\d+(?:\.\d+)?)\s*(px|em|rem|vw|vh|%)?", val)
+        if m:
+            mag = float(m.group(1))
+            unit = (m.group(2) or "px").lower()
+            if (unit == "px" and mag >= 500) or (unit != "px" and mag >= 50):
+                return f"offscreen_{prop}", effective_bg
+
+    if re.search(r"inset\(\s*100%", decls.get("clip-path", "")):
+        return "clip_path_hidden", effective_bg
+
+    if re.search(r"scale\(\s*0(?:\.0+)?\s*\)", decls.get("transform", "")):
+        return "transform_scale_zero", effective_bg
 
     color_raw = decls.get("color") or attrs_dict.get("color")
     fg = _parse_css_color(color_raw)
@@ -542,7 +554,8 @@ class _HiddenHtmlScanner(HTMLParser):
         while len(self._stack) > match_idx:
             frame = self._stack.pop()
             if frame["is_hidden"]:
-                snippet = " ".join("".join(frame["hidden_buf"]).split())  # type: ignore[arg-type]
+                raw_snip = _ZERO_WIDTH_RE.sub("", "".join(frame["hidden_buf"]))  # type: ignore[arg-type]
+                snippet = " ".join(raw_snip.split())
                 if snippet:
                     self.findings.append(
                         HiddenContentFinding(
@@ -587,7 +600,8 @@ class _HiddenHtmlScanner(HTMLParser):
         while self._stack:
             frame = self._stack.pop()
             if frame["is_hidden"]:
-                snippet = " ".join("".join(frame["hidden_buf"]).split())  # type: ignore[arg-type]
+                raw_snip = _ZERO_WIDTH_RE.sub("", "".join(frame["hidden_buf"]))  # type: ignore[arg-type]
+                snippet = " ".join(raw_snip.split())
                 if snippet:
                     self.findings.append(
                         HiddenContentFinding(
@@ -640,7 +654,7 @@ def _decode_unicode_tags(text: str) -> tuple[str, list[HiddenContentFinding]]:
         cleaned = _UNICODE_TAG_RE.sub("", cleaned)
 
     zw_count = len(_ZERO_WIDTH_RE.findall(cleaned))
-    if zw_count >= 5:
+    if zw_count >= 2:
         findings.append(
             HiddenContentFinding(
                 reason="zero_width_obfuscation",
@@ -649,6 +663,8 @@ def _decode_unicode_tags(text: str) -> tuple[str, list[HiddenContentFinding]]:
                 style="",
             )
         )
+        cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+    elif zw_count == 1:
         cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
 
     return cleaned, findings

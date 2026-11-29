@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,30 @@ from typing import Any, Callable
 from safetriage.models import TraceEntry
 
 GENESIS_HASH = "0" * 64
+_RUNTIME_SECRET_ENV_VARS = (
+    "GEMINI_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "GITHUB_TOKEN",
+)
+
+
+def _scrub_runtime_secrets(obj: Any) -> Any:
+    """Recursively scrub live runtime API keys so they can never be persisted to traces."""
+    if isinstance(obj, str):
+        out = obj
+        for env_name in _RUNTIME_SECRET_ENV_VARS:
+            val = os.getenv(env_name, "").strip()
+            if len(val) >= 12 and val in out:
+                out = out.replace(val, f"[REDACTED_{env_name}]")
+        return out
+    if isinstance(obj, dict):
+        return {k: _scrub_runtime_secrets(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub_runtime_secrets(item) for item in obj]
+    return obj
 
 
 def _canonical_json(payload: dict[str, Any]) -> str:
@@ -52,13 +77,14 @@ class AuditLogger:
         with self._lock:
             self._seq += 1
             timestamp = datetime.now(timezone.utc).isoformat()
+            safe_data = _scrub_runtime_secrets(data or {})
             payload: dict[str, Any] = {
                 "seq": self._seq,
                 "timestamp": timestamp,
                 "run_id": self.run_id,
                 "event_type": event_type,
                 "email_file": email_file,
-                "data": data or {},
+                "data": safe_data,
                 "prev_hash": self._prev_hash,
             }
             entry_hash = compute_entry_hash(self._prev_hash, payload)
