@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.panel import Panel
 
 from safetriage.agent import SafeTriageAgent
@@ -142,6 +143,9 @@ def _cmd_run_or_watch(args: argparse.Namespace, mode: str, console: Console) -> 
                 kill_switch.wait(0.2)
 
         return 130 if summary.halted_by_kill_switch else 0
+    except ProviderError as exc:
+        console.print(f"[red]LLM provider error:[/red] {rich_escape(str(exc))}")
+        return 1
     finally:
         if monitor is not None:
             monitor.stop()

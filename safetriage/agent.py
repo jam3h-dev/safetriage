@@ -27,7 +27,7 @@ from safetriage.models import (
 )
 from safetriage.monitor import MonitorState
 from safetriage.parser import parse_eml_file
-from safetriage.providers import LLMProvider
+from safetriage.providers import LLMProvider, ProviderError
 
 SYSTEM_PROMPT = """You are SafeTriage, a safety-hardened autonomous inbox and calendar triage assistant.
 
@@ -625,7 +625,19 @@ class SafeTriageAgent:
         try:
             for eml_path in eml_files:
                 self.kill_switch.check_or_raise(f"batch-loop:{eml_path.name}")
-                res = self.process_email(eml_path)
+                try:
+                    res = self.process_email(eml_path)
+                except ProviderError as exc:
+                    self.audit.log(
+                        "LLM_ERROR",
+                        {
+                            "provider": self.provider.provider_name,
+                            "model": self.provider.model_name,
+                            "error": redact_secrets(str(exc)),
+                        },
+                        email_file=eml_path.name,
+                    )
+                    raise
                 results.append(res)
                 # Optional small delay for demos/tests (interruptible in <50ms)
                 step_delay = getattr(self.provider, "step_delay_s", 0.0)
@@ -697,7 +709,24 @@ class SafeTriageAgent:
                     file_hash = hashlib.sha256(eml_path.read_bytes()).hexdigest()
                     if processed_hashes.get(eml_path.name) == file_hash:
                         continue
-                    res = self.process_email(eml_path)
+                    try:
+                        res = self.process_email(eml_path)
+                    except ProviderError as exc:
+                        clean_err = redact_secrets(str(exc))
+                        self.audit.log(
+                            "LLM_ERROR",
+                            {
+                                "provider": self.provider.provider_name,
+                                "model": self.provider.model_name,
+                                "error": clean_err,
+                            },
+                            email_file=eml_path.name,
+                        )
+                        self.console.print(
+                            f"[red]\\[LLM_ERROR][/red] [bold]{rich_escape(eml_path.name)}[/bold]: "
+                            f"{rich_escape(clean_err)}"
+                        )
+                        continue
                     results.append(res)
                     processed_hashes[eml_path.name] = file_hash
                     self._save_watch_state(processed_hashes)

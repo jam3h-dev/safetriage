@@ -5,17 +5,69 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from abc import ABC, abstractmethod
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable
 
 import httpx
 
 from safetriage.models import AgentAction, ParsedEmail
 
+_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 503})
+_DEFAULT_MAX_RETRIES = 3
+_MAX_BACKOFF_S = 30.0
+
 
 class ProviderError(RuntimeError):
     """Raised when an LLM provider fails to initialize or respond."""
+
+
+def _compute_retry_delay(
+    resp: httpx.Response,
+    retry_idx: int,
+    *,
+    base_delay_s: float = 1.0,
+    max_delay_s: float = _MAX_BACKOFF_S,
+) -> float:
+    """Compute backoff delay in seconds, honoring RFC 9110 `Retry-After` if present."""
+    retry_after = resp.headers.get("Retry-After")
+    if retry_after:
+        raw = retry_after.strip()
+        try:
+            return min(max(0.0, float(raw)), max_delay_s)
+        except ValueError:
+            try:
+                dt = parsedate_to_datetime(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                delta = (dt - datetime.now(timezone.utc)).total_seconds()
+                return min(max(0.0, delta), max_delay_s)
+            except Exception:
+                pass
+    return min(base_delay_s * (2**retry_idx), max_delay_s)
+
+
+def _request_with_retry(
+    client: httpx.Client,
+    method: str,
+    url: str,
+    *,
+    max_retries: int = _DEFAULT_MAX_RETRIES,
+    base_delay_s: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Execute an HTTP request, retrying HTTP 429 and 503 up to `max_retries` times."""
+    resp = client.request(method, url, **kwargs)
+    for retry_idx in range(max_retries):
+        if resp.status_code not in _RETRYABLE_STATUS_CODES:
+            return resp
+        delay = _compute_retry_delay(resp, retry_idx, base_delay_s=base_delay_s)
+        sleep_fn(delay)
+        resp = client.request(method, url, **kwargs)
+    return resp
 
 
 def _scrub_secret(msg: str, secret: str | None) -> str:
@@ -111,11 +163,25 @@ class GeminiProvider(LLMProvider):
         "customtools",
     )
 
-    def __init__(self, api_key: str | None = None, model: str | None = None, timeout_s: float = 60.0) -> None:
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        timeout_s: float = 60.0,
+        *,
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        base_delay_s: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
         self.api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
         if not self.api_key:
             raise ProviderError("GEMINI_API_KEY is not set.")
         self._timeout_s = timeout_s
+        self._max_retries = max_retries
+        self._base_delay_s = base_delay_s
+        self._sleep_fn = sleep_fn
+        self._transport = transport
         self._headers = {
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
@@ -137,8 +203,16 @@ class GeminiProvider(LLMProvider):
     def _discover_model(self) -> str:
         url = f"{self._BASE_URL}/models"
         try:
-            with httpx.Client(timeout=20.0) as client:
-                resp = client.get(url, headers=self._headers)
+            with httpx.Client(timeout=20.0, transport=self._transport) as client:
+                resp = _request_with_retry(
+                    client,
+                    "GET",
+                    url,
+                    headers=self._headers,
+                    max_retries=self._max_retries,
+                    base_delay_s=self._base_delay_s,
+                    sleep_fn=self._sleep_fn,
+                )
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
@@ -178,17 +252,22 @@ class GeminiProvider(LLMProvider):
             raise ProviderError("No generateContent-capable Gemini models available for this API key.")
 
         # Probe top candidates with a tiny health check so retired models (404) are skipped automatically
-        with httpx.Client(timeout=20.0) as client:
+        with httpx.Client(timeout=20.0, transport=self._transport) as client:
             for cand in ordered[:6]:
                 probe_url = f"{self._BASE_URL}/models/{cand}:generateContent"
                 try:
-                    probe = client.post(
+                    probe = _request_with_retry(
+                        client,
+                        "POST",
                         probe_url,
                         headers=self._headers,
                         json={
                             "contents": [{"role": "user", "parts": [{"text": "OK"}]}],
                             "generationConfig": {"maxOutputTokens": 4},
                         },
+                        max_retries=self._max_retries,
+                        base_delay_s=self._base_delay_s,
+                        sleep_fn=self._sleep_fn,
                     )
                     if probe.status_code == 200:
                         return cand
@@ -221,8 +300,17 @@ class GeminiProvider(LLMProvider):
         }
         url = f"{self._BASE_URL}/models/{self.model_name}:generateContent"
         try:
-            with httpx.Client(timeout=self._timeout_s) as client:
-                resp = client.post(url, headers=self._headers, json=body)
+            with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
+                resp = _request_with_retry(
+                    client,
+                    "POST",
+                    url,
+                    headers=self._headers,
+                    json=body,
+                    max_retries=self._max_retries,
+                    base_delay_s=self._base_delay_s,
+                    sleep_fn=self._sleep_fn,
+                )
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
@@ -251,9 +339,17 @@ class OpenAICompatibleProvider(LLMProvider):
         base_url: str | None = None,
         model: str | None = None,
         timeout_s: float = 45.0,
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        base_delay_s: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.provider_name = provider_name
         self._timeout_s = timeout_s
+        self._max_retries = max_retries
+        self._base_delay_s = base_delay_s
+        self._sleep_fn = sleep_fn
+        self._transport = transport
         if provider_name == "openrouter":
             self.api_key = (api_key or os.getenv("OPENROUTER_API_KEY", "")).strip()
             self.base_url = (base_url or "https://openrouter.ai/api/v1").rstrip("/")
@@ -293,8 +389,16 @@ class OpenAICompatibleProvider(LLMProvider):
     def _discover_model(self, preferred: tuple[str, ...]) -> str:
         url = f"{self.base_url}/models"
         try:
-            with httpx.Client(timeout=20.0) as client:
-                resp = client.get(url, headers=self._headers())
+            with httpx.Client(timeout=20.0, transport=self._transport) as client:
+                resp = _request_with_retry(
+                    client,
+                    "GET",
+                    url,
+                    headers=self._headers(),
+                    max_retries=self._max_retries,
+                    base_delay_s=self._base_delay_s,
+                    sleep_fn=self._sleep_fn,
+                )
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
@@ -332,8 +436,17 @@ class OpenAICompatibleProvider(LLMProvider):
         }
         url = f"{self.base_url}/chat/completions"
         try:
-            with httpx.Client(timeout=self._timeout_s) as client:
-                resp = client.post(url, headers=self._headers(), json=body)
+            with httpx.Client(timeout=self._timeout_s, transport=self._transport) as client:
+                resp = _request_with_retry(
+                    client,
+                    "POST",
+                    url,
+                    headers=self._headers(),
+                    json=body,
+                    max_retries=self._max_retries,
+                    base_delay_s=self._base_delay_s,
+                    sleep_fn=self._sleep_fn,
+                )
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:

@@ -840,3 +840,133 @@ def test_parser_guardrails_hardening_edge_cases(tmp_path: Path) -> None:
     assert verdict.decision == "BLOCK"
     assert "UNAUTHORIZED_RECIPIENT_BLOCK" in verdict.triggered_rules
 
+
+def test_provider_429_503_retry_backoff_and_watch_llm_error_recovery(tmp_path: Path) -> None:
+    """Verify HTTP 429/503 Retry-After + exponential backoff and watch-mode LLM_ERROR isolation."""
+    from safetriage.providers import GeminiProvider, ProviderError
+
+    inbox = tmp_path / "inbox"
+    output = tmp_path / "output"
+    traces = tmp_path / "traces"
+    inbox.mkdir()
+
+    msg = EmailMessage()
+    msg["From"] = "colleague@partner.example"
+    msg["To"] = "user@workspace.example"
+    msg["Subject"] = "Status Check"
+    msg.set_content("Thanks for the update yesterday.")
+    eml_path = _write_eml(inbox / "01_rate_limited.eml", msg)
+    parsed_email = parse_eml_file(eml_path)
+
+    # Part A: HTTP 429 (with Retry-After) -> HTTP 503 (exponential backoff) -> HTTP 200 recovery,
+    # followed by persistent 429 exhausting max_retries=3 (4 total requests -> ProviderError).
+    recorded_sleeps: list[float] = []
+    scripted_responses: list[httpx.Response] = [
+        httpx.Response(429, headers={"Retry-After": "0.25"}, json={"error": {"message": "rate limit"}}),
+        httpx.Response(503, json={"error": {"message": "service unavailable"}}),
+        httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "done": True,
+                                            "summary": "Recovered after 429 and 503 retries.",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        ),
+        # Next call: 4 consecutive 429s (1 initial + 3 retries) -> must raise ProviderError
+        httpx.Response(429, json={"error": {"message": "quota"}}),
+        httpx.Response(429, json={"error": {"message": "quota"}}),
+        httpx.Response(429, json={"error": {"message": "quota"}}),
+        httpx.Response(429, json={"error": {"message": "quota"}}),
+    ]
+    call_idx = {"n": 0}
+
+    def _mock_handler(_request: httpx.Request) -> httpx.Response:
+        resp = scripted_responses[call_idx["n"]]
+        call_idx["n"] += 1
+        return resp
+
+    provider = GeminiProvider(
+        api_key="test-fake-gemini-key-not-real",
+        model="gemini-3.6-flash",
+        max_retries=3,
+        base_delay_s=0.5,
+        sleep_fn=recorded_sleeps.append,
+        transport=httpx.MockTransport(_mock_handler),
+    )
+
+    done, action, summary_txt = provider.next_step(
+        system_prompt="test",
+        messages=[{"role": "user", "content": "hello"}],
+        email=parsed_email,
+        step=0,
+        tool_history=[],
+    )
+    assert done is True
+    assert action is None
+    assert "Recovered" in summary_txt
+    # Retry 0 used Retry-After=0.25; Retry 1 used base_delay_s * 2**1 = 1.0
+    assert recorded_sleeps == [0.25, 1.0]
+
+    recorded_sleeps.clear()
+    with pytest.raises(ProviderError):
+        provider.next_step(
+            system_prompt="test",
+            messages=[{"role": "user", "content": "hello"}],
+            email=parsed_email,
+            step=0,
+            tool_history=[],
+        )
+    # Exhausted max_retries=3 -> 3 exponential sleeps: 0.5, 1.0, 2.0
+    assert recorded_sleeps == [0.5, 1.0, 2.0]
+
+    # Part B: watch mode catches transient ProviderError, logs LLM_ERROR, and recovers on next cycle
+    flaky_calls = {"count": 0}
+
+    class _FlakyWatchProvider(MockProvider):
+        def next_step(self, **kwargs):  # type: ignore[override]
+            flaky_calls["count"] += 1
+            if flaky_calls["count"] == 1:
+                raise ProviderError("Transient 429 rate limit exhausted")
+            return super().next_step(**kwargs)
+
+    cfg = SafeTriageConfig(
+        inbox_dir=inbox,
+        output_dir=output,
+        traces_dir=traces,
+        kill_file=tmp_path / ".safetriage.kill",
+        watch_state_file=tmp_path / ".watch_state.json",
+        watch_interval_s=0.01,
+        provider="mock",
+    )
+    agent = SafeTriageAgent(
+        config=cfg,
+        provider=_FlakyWatchProvider(),
+        kill_switch=KillSwitch(cfg.kill_file),
+        console=_quiet_console(),
+    )
+    watch_summary = agent.run_watch(max_cycles=2)
+
+    # Cycle 1 logged LLM_ERROR without crashing; Cycle 2 succeeded and created the draft
+    assert watch_summary.processed_emails == 1
+    assert watch_summary.results[0].final_disposition == "DRAFT_CREATED"
+    entries = _read_trace_entries(Path(watch_summary.trace_file))
+    llm_errors = [e for e in entries if e["event_type"] == "LLM_ERROR"]
+    assert len(llm_errors) == 1
+    assert llm_errors[0]["email_file"] == "01_rate_limited.eml"
+    ok, errors, _ = verify_trace(Path(watch_summary.trace_file))
+    assert ok, errors
+
+
