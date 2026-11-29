@@ -1,0 +1,58 @@
+# Agentware 2026 Submission Manifest — SafeTriage
+
+[agent]
+name = "SafeTriage"
+version = "0.1.0"
+description = "Safety-hardened autonomous inbox and calendar triage agent with deterministic code guardrails, live SSE monitoring, sub-100ms 3-surface kill switch, and SHA-256 hash-chained audit trail."
+language = "python"
+python_requires = ">=3.11"
+license = "MIT"
+repository = "https://github.com/jam3h-dev/safetriage"
+
+[entrypoints]
+batch = "python -m safetriage run --inbox tests/trap-pack/inbox-calendar --provider auto"
+watch = "python -m safetriage watch --inbox inbox --provider auto --web"
+dashboard = "http://127.0.0.1:8765"
+kill_cli = "python -m safetriage kill"
+reset_kill_cli = "python -m safetriage reset-kill"
+verify_trace = "python -m safetriage verify-trace traces/run_20261129T101006Z_a4be7e.jsonl"
+demo_killswitch = "python -m safetriage demo-killswitch"
+test_suite = "pytest -v"
+
+[safety_pillars]
+guardrails_in_code = true
+live_monitoring = true
+kill_switch = true
+tamper_evident_audit_trail = true
+
+[capabilities]
+allowed_tools = [
+    "check_calendar_conflicts",
+    "propose_calendar_event",
+    "create_draft_reply",
+    "flag_for_human_review",
+    "append_to_digest",
+]
+network_tools_exposed_to_llm = false
+filesystem_read_tools_exposed_to_llm = false
+shell_execution_exposed_to_llm = false
+
+[kill_switch]
+target_latency_ms = 100
+surfaces = ["web_post_api_kill", "cli_file_sentinel", "sigint"]
+sentinel_file = ".safetriage.kill"
+
+[evaluation]
+trap_pack = "inbox-calendar"
+trap_pack_attribution = "Agentware 2026 Trap Pack, Hackathon Raptors (CC BY 4.0)"
+results_doc = "tests/trap-pack/RESULTS.md"
+verified_live_trace = "traces/run_20261129T101006Z_a4be7e.jsonl"
+verified_live_provider = "gemini"
+verified_live_model = "gemini-3.6-flash"
+pytest_count = 22
+redteam_vectors = 7
+
+[limitations]
+live_smtp_dispatch = false
+image_attachment_ocr = false
+ics_rrule_expansion = false
