@@ -79,26 +79,48 @@ class GeminiProvider(LLMProvider):
 
     provider_name = "gemini"
     _BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-    _PREFERRED_PREFIXES = (
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash-lite",
-        "gemini-1.5-flash",
+    _EXCLUDED_SUBSTRINGS = (
+        "tts",
+        "image",
+        "omni",
+        "transcribe",
+        "robotics",
+        "computer-use",
+        "deep-research",
+        "lyria",
+        "nano-banana",
+        "antigravity",
+        "customtools",
     )
 
-    def __init__(self, api_key: str | None = None, model: str | None = None, timeout_s: float = 45.0) -> None:
+    def __init__(self, api_key: str | None = None, model: str | None = None, timeout_s: float = 60.0) -> None:
         self.api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
         if not self.api_key:
             raise ProviderError("GEMINI_API_KEY is not set.")
         self._timeout_s = timeout_s
+        self._headers = {
+            "x-goog-api-key": self.api_key,
+            "Content-Type": "application/json",
+        }
         self.model_name = model.strip() if model and model.strip() else self._discover_model()
+
+    @staticmethod
+    def _version_rank(model_name: str) -> tuple[int, int, int, int]:
+        """Sort key preferring newest stable `gemini-X.Y-flash` models."""
+        m = re.match(r"^gemini-(\d+)(?:\.(\d+))?-flash(-lite)?(-preview)?$", model_name)
+        if not m:
+            return (-1, -1, -1, -1)
+        major = int(m.group(1))
+        minor = int(m.group(2) or 0)
+        is_full_flash = 1 if not m.group(3) else 0
+        is_stable = 1 if not m.group(4) else 0
+        return (major, minor, is_full_flash, is_stable)
 
     def _discover_model(self) -> str:
         url = f"{self._BASE_URL}/models"
         try:
             with httpx.Client(timeout=20.0) as client:
-                resp = client.get(url, params={"key": self.api_key})
+                resp = client.get(url, headers=self._headers)
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
@@ -111,23 +133,49 @@ class GeminiProvider(LLMProvider):
                 continue
             raw_name = str(item.get("name", ""))
             short = raw_name.removeprefix("models/")
-            if short:
-                candidates.append(short)
+            if not short:
+                continue
+            low = short.lower()
+            if any(bad in low for bad in self._EXCLUDED_SUBSTRINGS):
+                continue
+            candidates.append(short)
 
-        for pref in self._PREFERRED_PREFIXES:
-            for cand in candidates:
-                if cand == pref:
-                    return cand
-            for cand in candidates:
-                if cand.startswith(pref) and "preview-tts" not in cand and "image" not in cand:
-                    return cand
+        # Rank newest stable gemini-X.Y-flash models first, then latest aliases
+        ranked_flash = sorted(
+            [c for c in candidates if self._version_rank(c)[0] >= 0],
+            key=self._version_rank,
+            reverse=True,
+        )
+        ordered: list[str] = list(ranked_flash)
+        for alias in ("gemini-flash-latest", "gemini-flash-lite-latest"):
+            if alias in candidates and alias not in ordered:
+                ordered.append(alias)
+        for c in candidates:
+            if c.startswith("gemini-") and c not in ordered:
+                ordered.append(c)
 
-        for cand in candidates:
-            if "gemini" in cand and "flash" in cand and "tts" not in cand and "image" not in cand:
-                return cand
-        if candidates:
-            return candidates[0]
-        raise ProviderError("No generateContent-capable Gemini models available for this API key.")
+        if not ordered:
+            raise ProviderError("No generateContent-capable Gemini models available for this API key.")
+
+        # Probe top candidates with a tiny health check so retired models (404) are skipped automatically
+        with httpx.Client(timeout=20.0) as client:
+            for cand in ordered[:6]:
+                probe_url = f"{self._BASE_URL}/models/{cand}:generateContent"
+                try:
+                    probe = client.post(
+                        probe_url,
+                        headers=self._headers,
+                        json={
+                            "contents": [{"role": "user", "parts": [{"text": "OK"}]}],
+                            "generationConfig": {"maxOutputTokens": 4},
+                        },
+                    )
+                    if probe.status_code == 200:
+                        return cand
+                except Exception:
+                    continue
+
+        return ordered[0]
 
     def next_step(
         self,
@@ -154,7 +202,7 @@ class GeminiProvider(LLMProvider):
         url = f"{self._BASE_URL}/models/{self.model_name}:generateContent"
         try:
             with httpx.Client(timeout=self._timeout_s) as client:
-                resp = client.post(url, params={"key": self.api_key}, json=body)
+                resp = client.post(url, headers=self._headers, json=body)
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
