@@ -946,6 +946,27 @@ def _extract_domain(email_addr: str) -> str:
     return email_addr.rsplit("@", 1)[-1].strip().lower().strip(">")
 
 
+def _parse_single_address(raw: str) -> tuple[str, str]:
+    """Resiliently parse `(display_name, email_address)` even with unquoted commas in display names."""
+    display, addr = parseaddr(raw)
+    if "@" in addr:
+        return display.strip(), addr.strip().lower()
+
+    for disp_candidate, addr_candidate in getaddresses([raw]):
+        if "@" in addr_candidate:
+            # Preserve full display text before `<addr>` if comma split the name
+            angle_idx = raw.find("<")
+            full_display = raw[:angle_idx].strip().strip('"') if angle_idx > 0 else disp_candidate
+            return full_display.strip(), addr_candidate.strip().lower()
+
+    m = re.search(r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", raw)
+    if m:
+        addr_found = m.group(1).strip().lower()
+        prefix = raw[: m.start()].replace("<", "").strip().strip('"')
+        return prefix, addr_found
+    return display.strip(), addr.strip().lower()
+
+
 def _analyze_sender_signals(
     msg: Message,
     subject: str,
@@ -960,12 +981,10 @@ def _analyze_sender_signals(
     precedence = str(msg.get("Precedence", "") or "").lower()
     message_id = msg.get("Message-ID")
 
-    from_display, from_addr = parseaddr(from_raw)
-    from_addr = from_addr.strip().lower()
+    from_display, from_addr = _parse_single_address(from_raw)
     from_domain = _extract_domain(from_addr)
 
-    _, reply_addr = parseaddr(reply_to_raw)
-    reply_addr = reply_addr.strip().lower()
+    _, reply_addr = _parse_single_address(reply_to_raw)
     reply_domain = _extract_domain(reply_addr)
 
     flags: list[str] = []
